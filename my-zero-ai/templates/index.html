@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ app_name }} — Built From Zero</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1115;
+      --panel: #171a21;
+      --border: #262b36;
+      --text: #e8ecf2;
+      --muted: #98a2b3;
+      --user: #2563eb;
+      --ai: #1f2430;
+      --err: #7f1d1d;
+      --accent: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .title-wrap { display: flex; flex-direction: column; gap: 2px; }
+    header h1 { margin: 0; font-size: 1rem; font-weight: 600; }
+    .stats { font-size: 0.78rem; color: var(--muted); }
+    .stats strong { color: var(--accent); font-weight: 500; }
+    .controls { display: flex; align-items: center; gap: 12px; font-size: 0.82rem; color: var(--muted); }
+    .controls input[type="range"] { width: 90px; accent-color: var(--user); }
+    button {
+      background: #232834;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: #4b5563; }
+    button.primary { background: var(--user); border-color: var(--user); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    #chat {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      max-width: 780px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .msg {
+      padding: 11px 14px;
+      border-radius: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+      max-width: 85%;
+    }
+    .msg.user { background: var(--user); align-self: flex-end; }
+    .msg.assistant { background: var(--ai); border: 1px solid var(--border); align-self: flex-start; }
+    .msg.error { background: var(--err); align-self: center; font-size: 0.9rem; }
+    .hint { color: var(--muted); text-align: center; margin: auto; font-size: 0.92rem; line-height: 1.6; }
+    form {
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+      padding: 12px 18px;
+      display: flex;
+      justify-content: center;
+    }
+    .composer { display: flex; gap: 10px; max-width: 780px; width: 100%; }
+    input[type="text"] {
+      flex: 1;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title-wrap">
+      <h1>{{ app_name }}</h1>
+      <div class="stats">
+        <strong>0 API keys</strong> · {{ "{:,}".format(meta.num_params) }} params · vocab {{ meta.config.vocab_size }} · loss {{ meta.initial_loss }} → {{ meta.final_loss }} ({{ meta.examples }} pairs)
+      </div>
+    </div>
+    <div class="controls">
+      <label>Creativity <span id="temp-val">0.6</span>
+        <input id="temp" type="range" min="0" max="1.2" step="0.1" value="0.6" />
+      </label>
+      <button id="clear-btn" type="button">Clear</button>
+    </div>
+  </header>
+
+  <main id="chat">
+    <div class="hint" id="empty-hint">
+      Trained from random noise on your own corpus.<br />
+      Try: <em>who are you</em> · <em>how do you work</em> · <em>tell me a joke</em>
+    </div>
+  </main>
+
+  <form id="form">
+    <div class="composer">
+      <input id="input" type="text" maxlength="400" placeholder="Talk to your model..." autocomplete="off" />
+      <button id="send-btn" class="primary" type="submit">Send</button>
+    </div>
+  </form>
+
+  <script>
+    const STORAGE_KEY = "atlas_zero_chat_v1";
+    const chatEl = document.getElementById("chat");
+    const formEl = document.getElementById("form");
+    const inputEl = document.getElementById("input");
+    const sendBtn = document.getElementById("send-btn");
+    const clearBtn = document.getElementById("clear-btn");
+    const tempEl = document.getElementById("temp");
+    const tempVal = document.getElementById("temp-val");
+
+    let history = [];
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "[]");
+      if (Array.isArray(saved)) history = saved;
+    } catch (_) {}
+
+    tempEl.addEventListener("input", () => { tempVal.textContent = tempEl.value; });
+
+    function appendBubble(role, text) {
+      const hint = document.getElementById("empty-hint");
+      if (hint) hint.remove();
+      const div = document.createElement("div");
+      div.className = "msg " + role;
+      div.textContent = text;
+      chatEl.appendChild(div);
+      chatEl.scrollTop = chatEl.scrollHeight;
+      return div;
+    }
+
+    function renderAll() {
+      chatEl.innerHTML = "";
+      if (!history.length) {
+        const hint = document.createElement("div");
+        hint.className = "hint";
+        hint.id = "empty-hint";
+        hint.textContent = "Trained from random noise on your own corpus. Try: who are you · how do you work · tell me a joke";
+        chatEl.appendChild(hint);
+        return;
+      }
+      for (const m of history) appendBubble(m.role, m.content);
+    }
+
+    clearBtn.addEventListener("click", () => {
+      history = [];
+      sessionStorage.setItem(STORAGE_KEY, "[]");
+      renderAll();
+    });
+
+    formEl.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = inputEl.value.trim();
+      if (!text || sendBtn.disabled) return;
+
+      inputEl.value = "";
+      history.push({ role: "user", content: text });
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(history));
+      appendBubble("user", text);
+
+      sendBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: text,
+            temperature: parseFloat(tempEl.value),
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          appendBubble("error", data.error || ("HTTP " + resp.status));
+        } else {
+          const reply = data.reply || "...";
+          history.push({ role: "assistant", content: reply });
+          sessionStorage.setItem(STORAGE_KEY, JSON.stringify(history));
+          appendBubble("assistant", reply);
+        }
+      } catch (err) {
+        appendBubble("error", "Network error: " + err.message);
+      } finally {
+        sendBtn.disabled = false;
+        inputEl.focus();
+      }
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>
