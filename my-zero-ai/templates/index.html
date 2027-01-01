@@ -16,6 +16,7 @@
       --ai: #1f2430;
       --err: #7f1d1d;
       --accent: #22c55e;
+      --warn: #eab308;
     }
     * { box-sizing: border-box; }
     body {
@@ -66,17 +67,22 @@
       width: 100%;
       margin: 0 auto;
     }
+    .turn { display: flex; flex-direction: column; gap: 4px; max-width: 85%; }
+    .turn.user { align-self: flex-end; }
+    .turn.assistant { align-self: flex-start; }
+    .turn.error { align-self: center; }
     .msg {
       padding: 11px 14px;
       border-radius: 12px;
       line-height: 1.5;
       white-space: pre-wrap;
       word-wrap: break-word;
-      max-width: 85%;
     }
-    .msg.user { background: var(--user); align-self: flex-end; }
-    .msg.assistant { background: var(--ai); border: 1px solid var(--border); align-self: flex-start; }
-    .msg.error { background: var(--err); align-self: center; font-size: 0.9rem; }
+    .turn.user .msg { background: var(--user); }
+    .turn.assistant .msg { background: var(--ai); border: 1px solid var(--border); }
+    .turn.error .msg { background: var(--err); font-size: 0.9rem; }
+    .meta { font-size: 0.72rem; color: var(--muted); padding: 0 4px; }
+    .meta .unk { color: var(--warn); }
     .hint { color: var(--muted); text-align: center; margin: auto; font-size: 0.92rem; line-height: 1.6; }
     form {
       border-top: 1px solid var(--border);
@@ -102,12 +108,12 @@
     <div class="title-wrap">
       <h1>{{ app_name }}</h1>
       <div class="stats">
-        <strong>0 API keys</strong> · {{ "{:,}".format(meta.num_params) }} params · vocab {{ meta.config.vocab_size }} · loss {{ meta.initial_loss }} → {{ meta.final_loss }} ({{ meta.examples }} pairs)
+        <strong>0 API keys</strong> · {{ "{:,}".format(meta.num_params) }} params · vocab {{ meta.config.vocab_size }} · block {{ meta.config.block_size }} · train {{ meta.final_loss }}{% if meta.val_loss is not none %} · val {{ meta.val_loss }}{% endif %}
       </div>
     </div>
     <div class="controls">
-      <label>Creativity <span id="temp-val">0.6</span>
-        <input id="temp" type="range" min="0" max="1.2" step="0.1" value="0.6" />
+      <label>Creativity <span id="temp-val">0.3</span>
+        <input id="temp" type="range" min="0" max="1.2" step="0.1" value="0.3" />
       </label>
       <button id="clear-btn" type="button">Clear</button>
     </div>
@@ -115,8 +121,7 @@
 
   <main id="chat">
     <div class="hint" id="empty-hint">
-      Trained from random noise on your own corpus.<br />
-      Try: <em>who are you</em> · <em>how do you work</em> · <em>tell me a joke</em>
+      100% from scratch. Edit <code>data/corpus.txt</code> in GitHub to teach it new words and multi-turn chats.
     </div>
   </main>
 
@@ -128,7 +133,7 @@
   </form>
 
   <script>
-    const STORAGE_KEY = "atlas_zero_chat_v1";
+    const STORAGE_KEY = "atlas_zero_chat_v2";
     const chatEl = document.getElementById("chat");
     const formEl = document.getElementById("form");
     const inputEl = document.getElementById("input");
@@ -145,15 +150,36 @@
 
     tempEl.addEventListener("input", () => { tempVal.textContent = tempEl.value; });
 
-    function appendBubble(role, text) {
+    function appendTurn(role, text, debugInfo) {
       const hint = document.getElementById("empty-hint");
       if (hint) hint.remove();
-      const div = document.createElement("div");
-      div.className = "msg " + role;
-      div.textContent = text;
-      chatEl.appendChild(div);
+
+      const wrap = document.createElement("div");
+      wrap.className = "turn " + role;
+
+      const bubble = document.createElement("div");
+      bubble.className = "msg";
+      bubble.textContent = text;
+      wrap.appendChild(bubble);
+
+      if (debugInfo) {
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        const ctxText = document.createTextNode(
+          "ctx " + debugInfo.context_tokens + "/" + debugInfo.block_size
+        );
+        meta.appendChild(ctxText);
+        if (debugInfo.unknown_words && debugInfo.unknown_words.length > 0) {
+          const unkSpan = document.createElement("span");
+          unkSpan.className = "unk";
+          unkSpan.textContent = " · unknown: " + debugInfo.unknown_words.join(", ");
+          meta.appendChild(unkSpan);
+        }
+        wrap.appendChild(meta);
+      }
+
+      chatEl.appendChild(wrap);
       chatEl.scrollTop = chatEl.scrollHeight;
-      return div;
     }
 
     function renderAll() {
@@ -162,11 +188,11 @@
         const hint = document.createElement("div");
         hint.className = "hint";
         hint.id = "empty-hint";
-        hint.textContent = "Trained from random noise on your own corpus. Try: who are you · how do you work · tell me a joke";
+        hint.textContent = "100% from scratch. Edit data/corpus.txt in GitHub to teach it new words and multi-turn chats.";
         chatEl.appendChild(hint);
         return;
       }
-      for (const m of history) appendBubble(m.role, m.content);
+      for (const m of history) appendTurn(m.role, m.content, null);
     }
 
     clearBtn.addEventListener("click", () => {
@@ -183,7 +209,7 @@
       inputEl.value = "";
       history.push({ role: "user", content: text });
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(history));
-      appendBubble("user", text);
+      appendTurn("user", text, null);
 
       sendBtn.disabled = true;
       try {
@@ -191,21 +217,25 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            message: text,
+            messages: history,
             temperature: parseFloat(tempEl.value),
           }),
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          appendBubble("error", data.error || ("HTTP " + resp.status));
+          history.pop();
+          sessionStorage.setItem(STORAGE_KEY, JSON.stringify(history));
+          appendTurn("error", data.error || ("HTTP " + resp.status), null);
         } else {
           const reply = data.reply || "...";
           history.push({ role: "assistant", content: reply });
           sessionStorage.setItem(STORAGE_KEY, JSON.stringify(history));
-          appendBubble("assistant", reply);
+          appendTurn("assistant", reply, data);
         }
       } catch (err) {
-        appendBubble("error", "Network error: " + err.message);
+        history.pop();
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(history));
+        appendTurn("error", "Network error: " + err.message, null);
       } finally {
         sendBtn.disabled = false;
         inputEl.focus();
