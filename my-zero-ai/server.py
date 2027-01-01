@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render-ready Flask server for your 100%-from-scratch Mini-Transformer."""
+"""Render-ready Flask server with multi-turn context for your from-scratch model."""
 
 from __future__ import annotations
 
@@ -12,7 +12,14 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
 
-from model import BOT_ID, USER_ID, MiniTransformer, WordTokenizer
+from model import (
+    BOT_ID,
+    END_ID,
+    SPECIAL_TOKENS,
+    USER_ID,
+    MiniTransformer,
+    WordTokenizer,
+)
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # 64 KB max body
@@ -20,7 +27,7 @@ app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # 64 KB max body
 MODEL_DIR = Path(os.getenv("MODEL_DIR", "model"))
 APP_NAME = os.getenv("APP_NAME", "Atlas")
 RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "30"))
-MAX_USER_CHARS = 400
+MAX_MSG_CHARS = 400
 
 
 def load_artifacts(model_dir: Path):
@@ -69,6 +76,62 @@ def is_rate_limited(client_id: str) -> bool:
         return False
 
 
+def build_prompt_ids(
+    raw_messages: list[dict[str, str]],
+) -> tuple[list[int], list[str]]:
+    """Pack as many recent complete turns as fit inside block_size - 20."""
+    cleaned: list[tuple[str, str]] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role not in {"user", "assistant"} or not isinstance(content, str):
+            continue
+        text = content.strip()[:MAX_MSG_CHARS]
+        if text:
+            cleaned.append((role, text))
+
+    if not cleaned or cleaned[-1][0] != "user":
+        raise ValueError("Last message must be a non-empty user message.")
+
+    latest_user = cleaned[-1][1]
+    latest_tokens = TOKENIZER.tokenize(latest_user)
+    unknown_words: list[str] = []
+    seen: set[str] = set()
+    for t in latest_tokens:
+        if t not in SPECIAL_TOKENS and t not in TOKENIZER.stoi and t not in seen:
+            unknown_words.append(t)
+            seen.add(t)
+
+    budget = max(8, MODEL.block_size - 20)
+    latest_ids = TOKENIZER.encode(latest_user)[: max(1, budget - 2)]
+    prompt_tail = [USER_ID] + latest_ids + [BOT_ID]
+
+    # Collect prior (user, assistant) pairs walking backwards from newest to oldest.
+    prefix_chunks: list[list[int]] = []
+    used = len(prompt_tail)
+    idx = len(cleaned) - 2
+    while idx >= 1:
+        if cleaned[idx][0] == "assistant" and cleaned[idx - 1][0] == "user":
+            u_ids = TOKENIZER.encode(cleaned[idx - 1][1])
+            b_ids = TOKENIZER.encode(cleaned[idx][1])
+            chunk = [USER_ID] + u_ids + [BOT_ID] + b_ids + [END_ID]
+            if used + len(chunk) <= budget:
+                prefix_chunks.append(chunk)
+                used += len(chunk)
+                idx -= 2
+                continue
+            break
+        idx -= 1
+
+    prompt_ids: list[int] = []
+    for chunk in reversed(prefix_chunks):
+        prompt_ids.extend(chunk)
+    prompt_ids.extend(prompt_tail)
+    return prompt_ids, unknown_words
+
+
 @app.route("/health", methods=["GET", "HEAD"])
 def health():
     if request.method == "HEAD":
@@ -87,29 +150,37 @@ def api_chat():
         return jsonify({"error": "Slow down a bit (rate limit reached)."}), 429
 
     data = request.get_json(silent=True) or {}
-    text = data.get("message", "")
-    if not isinstance(text, str) or not text.strip():
-        return jsonify({"error": "Message cannot be empty."}), 400
-    text = text.strip()[:MAX_USER_CHARS]
+    raw_messages = data.get("messages")
+    if not isinstance(raw_messages, list):
+        single = data.get("message", "")
+        raw_messages = [{"role": "user", "content": single}] if isinstance(single, str) else []
 
-    raw_temp = data.get("temperature", 0.6)
+    try:
+        prompt_ids, unknown_words = build_prompt_ids(raw_messages)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    raw_temp = data.get("temperature", 0.3)
     try:
         temperature = max(0.0, min(1.5, float(raw_temp)))
     except (TypeError, ValueError):
-        temperature = 0.6
-
-    user_ids = TOKENIZER.encode(text)
-    max_prompt = max(1, MODEL.block_size - 16)
-    prompt_ids = [USER_ID] + user_ids[:max_prompt] + [BOT_ID]
+        temperature = 0.3
 
     out_ids = MODEL.generate(
         prompt_ids=prompt_ids,
-        max_new_tokens=24,
+        max_new_tokens=28,
         temperature=temperature,
-        top_k=12,
+        top_k=10,
     )
     reply = TOKENIZER.decode(out_ids) or "..."
-    return jsonify({"reply": reply})
+    return jsonify(
+        {
+            "reply": reply,
+            "unknown_words": unknown_words,
+            "context_tokens": len(prompt_ids),
+            "block_size": MODEL.block_size,
+        }
+    )
 
 
 if __name__ == "__main__":
